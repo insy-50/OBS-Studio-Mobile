@@ -3,20 +3,25 @@ name: Build OBSR and OBS Studio Mobile
   push:
     branches: [main, master]
   workflow_dispatch: {}
+
 permissions:
   contents: read
+
 jobs:
   android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+
       - run: |
           unzip -q OBS2PF.zip
           if [ ! -f icon.png ] && [ -f icon.webp ]; then cp icon.webp icon.png; fi
@@ -32,6 +37,7 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify OBS-Studio-Mobile.apk
         name: Build and verify Android release APK
         shell: bash
+
       - uses: actions/upload-artifact@v7
         with:
           name: Android
@@ -43,9 +49,68 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+
       - run: |
           python -m zipfile -e OBS2PF.zip .
           if [ ! -f icon.png ] && [ -f icon.webp ]; then cp icon.webp icon.png; fi
           cd OBSMobile/rust-desktop
           printf '\n[build-dependencies]\nwinresource = "0.1"\n' >> Cargo.toml
           echo 'fn main() { let mut r = winresource::WindowsResource::new(); r.set("ProductName","OBSR").set("FileDescription","OBSR").set("OriginalFilename","OBSR.exe"); if std::path::Path::new("studio.ico").exists() { r.set_icon("studio.ico"); } r.compile().unwrap(); }' > build.rs
+          if [ -f ../../icon.png ]; then
+            python -m pip install --quiet Pillow
+            python -c 'from PIL import Image,ImageOps; i=ImageOps.pad(Image.open("../../icon.png").convert("RGBA"),(256,256)); i.save("studio.ico"); open("src/studio.rgba","wb").write(i.resize((64,64)).tobytes())'
+            sed -i 's/egui::ViewportBuilder::default()/&.with_icon(egui::IconData { rgba: include_bytes!("studio.rgba").to_vec(), width: 64, height: 64 })/' src/main.rs
+          fi
+          cargo test --release
+          if command -v ffmpeg && command -v ffprobe; then cargo test --release encode_six_tracks -- --ignored; fi
+          cargo build --release
+          cp target/release/studio-desktop.exe ../../OBSR.exe
+        name: Test and build OBSR for Windows
+        shell: bash
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Windows
+          path: OBSR.exe
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [android, windows]
+    if: ${{ !cancelled() && (needs.android.result == 'success' || needs.windows.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - run: |
+          files=()
+          title="OBS-2PF build $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          if [[ "$APK" == success ]]; then
+            unzip -tq dist/OBS-Studio-Mobile.apk
+            files+=(dist/OBS-Studio-Mobile.apk)
+          else
+            title+=" (Windows only)"
+          fi
+          if [[ "$EXE" == success ]]; then
+            file dist/OBSR.exe | grep -Fq 'PE32+'
+            files+=(dist/OBSR.exe)
+          else
+            title+=" (Android only)"
+          fi
+          tag="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test "${#files[@]}" -gt 0
+          gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title" --notes "Test build. Android is debug-signed. OBSR needs ffmpeg.exe with libx264."
+          echo "### [Open release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
+        name: Publish successful builds to Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ needs.android.result }}
+          EXE: ${{ needs.windows.result }}
