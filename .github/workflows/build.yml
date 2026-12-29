@@ -1,33 +1,118 @@
 name: Build APK
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+    paths: [OBSMobile.zip, icon.png]
+  workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
+concurrency:
+  group: obs-mobile-release
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
-      - run: unzip -q OBSMobile.zip
-      - name: Use my icon if uploaded
+          gradle-version: '8.9'
+      - name: Prepare Android sources and icon
         run: |
+          unzip -q OBSMobile.zip
           if [ -f icon.png ]; then
-            rm OBSMobile/app/src/main/res/drawable/ic_launcher.xml
+            rm -f OBSMobile/app/src/main/res/drawable/ic_launcher.xml
             cp icon.png OBSMobile/app/src/main/res/drawable/ic_launcher.png
           fi
-      - run: gradle -p OBSMobile assembleRelease
-      - name: Publish APK to Releases
+      - name: Build unsigned release
+        run: |
+          gradle -p OBSMobile :app:assembleRelease -PunsignedForRelease=true
+          mkdir staging
+          cp OBSMobile/app/build/outputs/apk/release/app-release-unsigned.apk staging/
+          cp OBSMobile/RELEASE_NOTES.txt staging/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-unsigned
+          path: staging/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-unsigned
+          path: out
+      - name: Prepare Android signing tools
+        run: |
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [ ! -x "$tools/apksigner" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0'
+          fi
+          "$tools/zipalign" -c 4 out/app-release-unsigned.apk
+      - name: Sign APK and verify certificate
+        env:
+          OBS_KEYSTORE_BASE64: ${{ secrets.OBS_KEYSTORE_BASE64 }}
+          OBS_KEYSTORE_PASSWORD: ${{ secrets.OBS_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          store=$(mktemp "$RUNNER_TEMP/obs.XXXXXXXX")
+          trap 'rm -f "$store"' EXIT
+          printf '%s' "$OBS_KEYSTORE_BASE64" | base64 --decode > "$store"
+          unset OBS_KEYSTORE_BASE64
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign --ks "$store" --ks-type PKCS12 --ks-key-alias obs-release \
+            --ks-pass env:OBS_KEYSTORE_PASSWORD --key-pass env:OBS_KEYSTORE_PASSWORD \
+            --out OBSMobile.apk out/app-release-unsigned.apk
+          unset OBS_KEYSTORE_PASSWORD
+          "$signer" verify --print-certs OBSMobile.apk > certificate.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 5a3426119b1a43f7c0cd1239a917928ed8f7a7ec582e02047675cd682896c44a' certificate.txt
+      - name: Generate update manifest from the signed APK
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging OBSMobile.apk > badging.txt
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re
+          apk = pathlib.Path("OBSMobile.apk")
+          badging = pathlib.Path("badging.txt").read_text().splitlines()[0]
+          match = re.match(r"package: name='([^']+)' versionCode='([0-9]+)' versionName='([A-Za-z0-9._+-]{1,48})'", badging)
+          if not match or match[1] != "com.darkbreat.obsstudioandroid":
+              raise SystemExit("Unexpected APK identity")
+          notes = pathlib.Path("out/RELEASE_NOTES.txt").read_text().strip()
+          if not 0 < apk.stat().st_size <= 350_000_000 or not 0 < len(notes) <= 1800:
+              raise SystemExit("Check APK size and release notes")
+          with apk.open('rb') as stream:
+              digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+          data = dict(schema=1, packageName=match[1], versionCode=int(match[2]), versionName=match[3],
+                      tag="build-" + os.environ["GITHUB_RUN_NUMBER"], size=apk.stat().st_size,
+                      sha256=digest, notes=notes)
+          pathlib.Path("update.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+          PY
+      - name: Publish APK and update manifest together
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp OBSMobile/app/build/outputs/apk/release/app-release.apk OBSMobile.apk
-          gh release create "build-${{ github.run_number }}" OBSMobile.apk \
-            --title "OBS Mobile build ${{ github.run_number }}" \
-            --notes "Test build" \
-            --target "${{ github.sha }}"
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$current" != "$GITHUB_SHA" ]; then
+            echo "A newer commit is on main. Skipping this release."
+            exit 0
+          fi
+          version=$(jq -r .versionName update.json)
+          gh release create "build-$GITHUB_RUN_NUMBER" OBSMobile.apk update.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "OBS Studio Mobile $version" --notes-file out/RELEASE_NOTES.txt
