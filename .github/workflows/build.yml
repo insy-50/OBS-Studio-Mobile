@@ -102,6 +102,34 @@ jobs:
                       sha256=digest, notes=notes)
           pathlib.Path("update.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
           PY
+      - name: Format release notes after the build and signature checks
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          run = os.environ["GITHUB_RUN_NUMBER"]
+          url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          lines = [f"✅ [Android build #{run}]({url}) passed. The APK signature was verified.", ""]
+          # In RELEASE_NOTES.txt, use a heading on its own line, then one change per line.
+          # Plain text also works in the Android prompt. Omit sections that do not apply.
+          headings = {"Added", "Changed", "Improved", "Fixed", "Removed", "Known issues", "Installation", "What's new", "Update safeguards"}
+          heading, last = "What's new", None
+          for raw in pathlib.Path("out/RELEASE_NOTES.txt").read_text().splitlines():
+              item = raw.strip().lstrip("#").strip()
+              if not item:
+                  continue
+              if item.rstrip(":") in headings:
+                  heading = item.rstrip(":")
+                  continue
+              if heading != last:
+                  if last:
+                      lines.append("")
+                  lines.extend(["## " + heading, ""])
+                  last = heading
+              lines.append("- " + item.removeprefix("- ").removeprefix("* "))
+          if not last:
+              raise SystemExit("Include at least one release note")
+          pathlib.Path("release.md").write_text("\n".join(lines) + "\n")
+          PY
       - name: Publish APK and update manifest together
         env:
           GH_TOKEN: ${{ github.token }}
@@ -115,4 +143,4 @@ jobs:
           version=$(jq -r .versionName update.json)
           gh release create "build-$GITHUB_RUN_NUMBER" OBSMobile.apk update.json \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "OBS Studio Mobile $version" --notes-file out/RELEASE_NOTES.txt
+            --title "OBS Studio Mobile $version" --notes-file release.md
