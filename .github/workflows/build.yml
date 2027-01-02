@@ -141,6 +141,39 @@ jobs:
             exit 0
           fi
           version=$(jq -r .versionName update.json)
+          title="OBS Studio Mobile $version"
+          if [ "$version" = "1.0-Release" ]; then
+            title="OBS Studio Android 1.0-Release"
+            jq -e '.versionCode == 130' update.json >/dev/null
+          fi
           gh release create "build-$GITHUB_RUN_NUMBER" OBSMobile.apk update.json \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "OBS Studio Mobile $version" --notes-file release.md
+            --title "$title" --notes-file release.md
+
+      - name: Mark earlier test builds as pre-releases after 1.0 publishes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [ "$(jq -r .versionName update.json)" = "1.0-Release" ] || exit 0
+          repo="repos/$GITHUB_REPOSITORY"
+          tag=$(jq -r .tag update.json)
+          gh api "$repo/releases/latest" > latest.json
+          jq -e --arg tag "$tag" --arg sha "$GITHUB_SHA" \
+            '.tag_name == $tag and .target_commitish == $sha and (.prerelease == false) and
+             (.assets | map(select(.state == "uploaded") | .name) | contains(["OBSMobile.apk","update.json"]))' latest.json >/dev/null
+          for file in OBSMobile.apk update.json; do
+            expected=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .digest' latest.json)
+            test "$expected" = "sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+          done
+          # Limit this one-time change to the published test builds preceding 1.0.
+          gh api --paginate "$repo/releases?per_page=100" --jq \
+            '.[] | select(.draft == false and .prerelease == false and
+              (.tag_name | test("^build-([4-9]|[1-6][0-9]|7[0-4])$"))) | [.id,.tag_name] | @tsv' > prior.tsv
+          while read -r id old; do
+            sleep 1
+            echo "Marking $old as a pre-release"
+            gh api --method PATCH "$repo/releases/$id" -F prerelease=true -f make_latest=false \
+              | jq -e --arg old "$old" '.tag_name == $old and .prerelease and (.draft == false)' >/dev/null
+          done < prior.tsv
+          test "$(gh api "$repo/releases/latest" --jq .tag_name)" = "$tag"
